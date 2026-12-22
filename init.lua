@@ -994,6 +994,7 @@ local function apply_completion_entry(entry, expected_path, prefix_start)
     larry.buf.insert(cur_line, rep_start_col, insert_text)
   end
   record_just_accepted(expected_path)
+  sync_document(expected_path, larry.buf.text(), false)
 
   -- Case 3: Deferred auto-import via completionItem/resolve (e.g. BasedPyright / lazy servers)
   -- Only resolve when additionalTextEdits is nil (an explicit empty {} means no import needed).
@@ -1079,10 +1080,24 @@ local function send_completion_request(req, manual)
       return
     end
 
+    -- Workaround for Larry binaries that invoke show_completions / show_picker
+    -- callbacks outside plugin.Manager.withAPI (where m.activeAPI is nil and
+    -- larry.buf.* calls become no-ops). Deferring 1ms runs inside HandleAsyncEvent
+    -- with a live EditorAPI bound.
+    local function run_with_editor_api(fn)
+      if larry.buf.filepath() ~= "" then
+        fn()
+      else
+        larry.timer.after(1, fn)
+      end
+    end
+
     local function on_select(chosen)
       local matched = find_matching_entry(entries, chosen)
       if matched then
-        apply_completion_entry(matched, req.path, prefix_start)
+        run_with_editor_api(function()
+          apply_completion_entry(matched, req.path, prefix_start)
+        end)
       end
     end
 
@@ -1115,7 +1130,9 @@ local function send_completion_request(req, manual)
       local idx = tonumber(chosen.id)
       local matched = idx and entries[idx] or find_matching_entry(entries, chosen)
       if matched then
-        apply_completion_entry(matched, req.path, prefix_start)
+        run_with_editor_api(function()
+          apply_completion_entry(matched, req.path, prefix_start)
+        end)
       end
     end)
   end)
