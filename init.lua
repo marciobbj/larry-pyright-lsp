@@ -2,20 +2,22 @@
 --
 -- Features:
 --   • Live type checking & diagnostics (inline underlines, status bar counts, gutter signs)
+--   • Incremental document sync & LRU open-document management for low latency
+--   • Auto-import completions (applies additionalTextEdits & completionItem/resolve)
 --   • Hover documentation (Alt+K)
 --   • Go to definition (Alt+D) & Go to type definition
---   • Find references picker with code previews (Alt+R)
+--   • Find references picker with cached code previews (Alt+R)
 --   • Document symbols outline picker (Alt+S)
---   • Code completions picker with smart prefix replacement (Alt+J)
+--   • Smart debounced floating completions with request cancellation (Alt+J)
 --   • Signature help & diagnostics picker via Command Palette (Alt+P / F1)
---   • Automatic project root & Python virtualenv (.venv / venv) discovery
+--   • Non-blocking project root & Python virtualenv (.venv / venv) discovery
 
 local H = require("helpers")
 
 larry.plugin({
   name = "pyright",
-  version = "1.0.0",
-  description = "Python LSP powered by Pyright (diagnostics, hover, definitions, references, symbols, completions)",
+  version = "1.1.0",
+  description = "Python LSP powered by Pyright (diagnostics, hover, definitions, references, symbols, completions & auto-import)",
   author = "Larry",
 })
 
@@ -44,10 +46,17 @@ local cfg = {
   diagnostic_mode = user_cfg.diagnostic_mode or "openFilesOnly", -- openFilesOnly | workspace
   auto_search_paths = (user_cfg.auto_search_paths ~= false),
   use_library_code_for_types = (user_cfg.use_library_code_for_types ~= false),
+  auto_import_completions = (user_cfg.auto_import_completions ~= false),
+  indexing = (user_cfg.indexing ~= false),
   extra_paths = user_cfg.extra_paths or {},
   show_gutter_signs = (user_cfg.show_gutter_signs ~= false),
   auto_complete = (user_cfg.auto_complete ~= false),
   auto_complete_min_chars = tonumber(user_cfg.auto_complete_min_chars) or 2,
+  auto_complete_debounce_ms = tonumber(user_cfg.auto_complete_debounce_ms) or 120,
+  max_completion_items = tonumber(user_cfg.max_completion_items) or 60,
+  max_diagnostics = tonumber(user_cfg.max_diagnostics) or 500,
+  max_open_docs = tonumber(user_cfg.max_open_docs) or 12,
+  debug = (user_cfg.debug == true),
   keymaps = type(user_cfg.keymaps) == "table" and user_cfg.keymaps or {},
 }
 
@@ -55,47 +64,70 @@ local state = {
   client = nil,
   starting = false,
   initialized = false,
+  sync_kind = 1,            -- 1 = Full, 2 = Incremental (detected from server capabilities)
+  resolve_provider = false, -- true when server supports completionItem/resolve
   root = "",
   server_cmd = "",
   python_path = "",
   missing_notified = false,
   stopping = false,
-  opened_docs = {},      -- uri -> { path = string, version = int, text = string }
-  pending_syncs = {},    -- path -> true (queued while initialize is in-flight)
-  diag_counts = {},      -- path -> { errors = int, warnings = int }
+  access_seq = 0,
+  opened_docs = {},         -- uri -> { path, version, text, last_used }
+  pending_syncs = {},       -- path -> true (queued while initialize is in-flight)
+  diag_counts = {},         -- path -> { errors, warnings, total }
+  root_cache = {},          -- dir -> root
+  cmd_cache = {},           -- root -> cmd or false
   completion_seq = 0,
+  completion_timer = nil,
+  inflight_completion_id = nil,
+  last_completion = nil,    -- { path, line, start_col, prefix, is_incomplete }
+  just_accepted = nil,      -- { path, line, col, line_text }
+  last_line_lens = {},      -- "path:line" -> #line_text
 }
 
--- ── Environment & Binary Discovery ──
+-- ── Environment & Binary Discovery (Cached, Non-Blocking) ──
 
 local function find_project_root(filepath)
   if type(filepath) == "string" and filepath ~= "" then
-    local dir = larry.fs.dirname(filepath)
-    local prev = ""
-    while dir and dir ~= "" and dir ~= prev do
-      for _, marker in ipairs(ROOT_MARKERS) do
-        if larry.fs.exists(larry.fs.join(dir, marker)) then
-          return dir
-        end
+    local start_dir = larry.fs.dirname(filepath)
+    if start_dir and start_dir ~= "" then
+      local cached = state.root_cache[start_dir]
+      if cached then
+        return cached
       end
-      prev = dir
-      dir = larry.fs.dirname(dir)
+      local dir = start_dir
+      local prev = ""
+      while dir and dir ~= "" and dir ~= prev do
+        for _, marker in ipairs(ROOT_MARKERS) do
+          if larry.fs.exists(larry.fs.join(dir, marker)) then
+            state.root_cache[start_dir] = dir
+            return dir
+          end
+        end
+        prev = dir
+        dir = larry.fs.dirname(dir)
+      end
+      local ws = larry.workspace.root()
+      local fallback = (ws and ws ~= "") and ws or start_dir
+      state.root_cache[start_dir] = fallback
+      return fallback
     end
   end
   local ws = larry.workspace.root()
   if ws and ws ~= "" then
     return ws
   end
-  if type(filepath) == "string" and filepath ~= "" then
-    return larry.fs.dirname(filepath)
-  end
   return "."
 end
 
+-- Fast, non-blocking virtualenv / interpreter detection.
+-- Never invokes synchronous subprocesses on the UI thread; if no local venv is
+-- found, Pyright discovers the system Python asynchronously on its own.
 local function detect_python_interpreter(root)
   if cfg.python_path ~= "" then
     return cfg.python_path
   end
+
   local venv_dirs = { ".venv", "venv", ".env", "env" }
   for _, vdir in ipairs(venv_dirs) do
     local unix_py = larry.fs.join(root, vdir, "bin", "python")
@@ -107,22 +139,48 @@ local function detect_python_interpreter(root)
       return win_py
     end
   end
-  if larry.exec.has("python3") then
-    local out, _, err = larry.exec.sync("python3", { "-c", "import sys; print(sys.executable)" }, { dir = root, timeout_ms = 2000 })
-    local resolved = H.trim(out)
-    if not err and resolved ~= "" then
-      return resolved
+
+  local active_venv = os.getenv("VIRTUAL_ENV")
+  if type(active_venv) == "string" and active_venv ~= "" then
+    local unix_py = larry.fs.join(active_venv, "bin", "python")
+    if larry.fs.exists(unix_py) then
+      return unix_py
+    end
+    local win_py = larry.fs.join(active_venv, "Scripts", "python.exe")
+    if larry.fs.exists(win_py) then
+      return win_py
     end
   end
+
+  local conda_prefix = os.getenv("CONDA_PREFIX")
+  if type(conda_prefix) == "string" and conda_prefix ~= "" then
+    local unix_py = larry.fs.join(conda_prefix, "bin", "python")
+    if larry.fs.exists(unix_py) then
+      return unix_py
+    end
+    local win_py = larry.fs.join(conda_prefix, "python.exe")
+    if larry.fs.exists(win_py) then
+      return win_py
+    end
+  end
+
   return ""
 end
 
 local function resolve_server_command(root)
+  local cached = state.cmd_cache[root]
+  if cached ~= nil then
+    return cached or nil
+  end
+
+  local found = nil
+
   if cfg.cmd ~= "" then
     if larry.fs.exists(cfg.cmd) or larry.exec.has(cfg.cmd) then
-      return cfg.cmd
+      found = cfg.cmd
     end
-    return nil
+    state.cmd_cache[root] = found or false
+    return found
   end
 
   -- Check project-local virtualenvs first
@@ -132,10 +190,12 @@ local function resolve_server_command(root)
     for _, bname in ipairs(bin_names) do
       local candidate = larry.fs.join(root, vdir, "bin", bname)
       if larry.fs.exists(candidate) then
+        state.cmd_cache[root] = candidate
         return candidate
       end
       local win_candidate = larry.fs.join(root, vdir, "Scripts", bname .. ".exe")
       if larry.fs.exists(win_candidate) then
+        state.cmd_cache[root] = win_candidate
         return win_candidate
       end
     end
@@ -144,6 +204,7 @@ local function resolve_server_command(root)
   -- Check PATH
   for _, bname in ipairs(bin_names) do
     if larry.exec.has(bname) then
+      state.cmd_cache[root] = bname
       return bname
     end
   end
@@ -162,12 +223,14 @@ local function resolve_server_command(root)
       for _, bname in ipairs(bin_names) do
         local candidate = larry.fs.join(dir, bname)
         if larry.fs.exists(candidate) then
+          state.cmd_cache[root] = candidate
           return candidate
         end
       end
     end
   end
 
+  state.cmd_cache[root] = false
   return nil
 end
 
@@ -175,6 +238,8 @@ local function build_python_settings()
   local analysis = {
     autoSearchPaths = cfg.auto_search_paths,
     useLibraryCodeForTypes = cfg.use_library_code_for_types,
+    autoImportCompletions = cfg.auto_import_completions,
+    indexing = cfg.indexing,
     diagnosticMode = cfg.diagnostic_mode,
     typeCheckingMode = cfg.type_checking_mode,
   }
@@ -202,73 +267,57 @@ local function handle_publish_diagnostics(params)
   end
   local path = larry.lsp.uri_to_path(params.uri)
   local raw = params.diagnostics
+  local raw_count = (type(raw) == "table") and #raw or 0
+
+  -- Fast no-op when server publishes empty diagnostics for an already-clean file
+  local prev = state.diag_counts[path]
+  if raw_count == 0 and prev and prev.total == 0 then
+    return
+  end
+
   local diags = {}
-  local signs = {}
   local errs, warns = 0, 0
+  local limit = math.min(raw_count, cfg.max_diagnostics)
 
-  if type(raw) == "table" then
-    for i = 1, #raw do
-      local d = raw[i]
-      if type(d) == "table" and type(d.range) == "table" then
-        local start_line, start_col = H.from_lsp_position(d.range.start)
-        local end_line, end_col = H.from_lsp_position(d.range["end"])
-        local sev = tonumber(d.severity) or 2
-        if sev == 1 then
-          errs = errs + 1
-        elseif sev == 2 then
-          warns = warns + 1
-        end
-
-        local item_end_col = nil
-        if end_line == start_line and end_col > start_col then
-          item_end_col = end_col
-        end
-
-        local code_str = ""
-        if d.code ~= nil then
-          code_str = tostring(d.code)
-        end
-        local src = (type(d.source) == "string" and d.source ~= "") and d.source or "pyright"
-
-        table.insert(diags, {
-          line = start_line,
-          col = start_col,
-          end_col = item_end_col,
-          severity = sev,
-          source = src,
-          code = code_str,
-          message = tostring(d.message or ""),
-        })
-
-        if cfg.show_gutter_signs then
-          local sign_text = "ℹ"
-          local sign_color = "cyan"
-          local prio = 30
-          if sev == 1 then
-            sign_text = "●"
-            sign_color = "red"
-            prio = 90
-          elseif sev == 2 then
-            sign_text = "▲"
-            sign_color = "yellow"
-            prio = 60
-          end
-          table.insert(signs, {
-            line = start_line,
-            text = sign_text,
-            color = sign_color,
-            priority = prio,
-          })
-        end
+  for i = 1, limit do
+    local d = raw[i]
+    if type(d) == "table" and type(d.range) == "table" then
+      local start_line, start_col = H.from_lsp_position(d.range.start)
+      local end_line, end_col = H.from_lsp_position(d.range["end"])
+      local sev = tonumber(d.severity) or 2
+      if sev == 1 then
+        errs = errs + 1
+      elseif sev == 2 then
+        warns = warns + 1
       end
+
+      local item_end_col = nil
+      if end_line == start_line and end_col > start_col then
+        item_end_col = end_col
+      end
+
+      local code_str = ""
+      if d.code ~= nil then
+        code_str = tostring(d.code)
+      end
+      local src = (type(d.source) == "string" and d.source ~= "") and d.source or "pyright"
+
+      diags[#diags + 1] = {
+        line = start_line,
+        col = start_col,
+        end_col = item_end_col,
+        severity = sev,
+        source = src,
+        code = code_str,
+        message = tostring(d.message or ""),
+      }
     end
   end
 
-  state.diag_counts[path] = { errors = errs, warnings = warns }
+  state.diag_counts[path] = { errors = errs, warnings = warns, total = #diags }
+  -- Note: Larry automatically synthesizes diagnostic gutter signs (●, ▲, ℹ) from
+  -- larry.diagnostics.set(), so we avoid a redundant larry.gutter.set() pass.
   larry.diagnostics.set(path, NAMESPACE, diags)
-  if cfg.show_gutter_signs then
-    larry.gutter.set(path, NAMESPACE, signs)
-  end
 end
 
 local function clear_all_ui_state()
@@ -278,7 +327,57 @@ local function clear_all_ui_state()
   state.diag_counts = {}
 end
 
--- ── Document Sync ──
+-- ── Completion Cancellation Helper ──
+
+local function cancel_pending_completion()
+  if state.completion_timer ~= nil then
+    larry.timer.cancel(state.completion_timer)
+    state.completion_timer = nil
+  end
+  if state.inflight_completion_id ~= nil and state.client and state.client:is_running() then
+    pcall(function()
+      state.client:notify("$/cancelRequest", { id = state.inflight_completion_id })
+    end)
+    state.inflight_completion_id = nil
+  end
+end
+
+-- ── Document Sync (Incremental + LRU Eviction) ──
+
+local function evict_lru_docs(keep_uri)
+  local max_docs = cfg.max_open_docs
+  if max_docs <= 0 or not state.client or not state.client:is_running() then
+    return
+  end
+
+  local count = 0
+  for _ in pairs(state.opened_docs) do
+    count = count + 1
+  end
+
+  while count > max_docs do
+    local oldest_uri = nil
+    local oldest_seq = nil
+    for u, d in pairs(state.opened_docs) do
+      if u ~= keep_uri then
+        if oldest_seq == nil or (d.last_used or 0) < oldest_seq then
+          oldest_uri = u
+          oldest_seq = d.last_used or 0
+        end
+      end
+    end
+    if not oldest_uri then
+      break
+    end
+    state.opened_docs[oldest_uri] = nil
+    count = count - 1
+    pcall(function()
+      state.client:notify("textDocument/didClose", {
+        textDocument = { uri = oldest_uri },
+      })
+    end)
+  end
+end
 
 local function sync_document(path, text, is_save)
   if not state.client or not state.initialized or not state.client:is_running() then
@@ -294,11 +393,17 @@ local function sync_document(path, text, is_save)
   local uri = larry.lsp.path_to_uri(path)
   local doc = state.opened_docs[uri]
 
+  state.access_seq = state.access_seq + 1
+
   if not doc then
+    if text == nil then
+      text = larry.buf.text()
+    end
     state.opened_docs[uri] = {
       path = path,
       version = 1,
       text = text,
+      last_used = state.access_seq,
     }
     state.client:notify("textDocument/didOpen", {
       textDocument = {
@@ -308,24 +413,33 @@ local function sync_document(path, text, is_save)
         text = text,
       },
     })
-  elseif doc.text ~= text then
-    doc.version = doc.version + 1
-    doc.text = text
-    state.client:notify("textDocument/didChange", {
-      textDocument = {
-        uri = uri,
-        version = doc.version,
-      },
-      contentChanges = {
-        { text = text },
-      },
-    })
+    evict_lru_docs(uri)
+  else
+    doc.last_used = state.access_seq
+    if text ~= nil and doc.text ~= text then
+      local change
+      if state.sync_kind == 2 then
+        change = H.compute_incremental_change(doc.text, text)
+      else
+        change = { text = text }
+      end
+      if change ~= nil then
+        doc.version = doc.version + 1
+        doc.text = text
+        state.client:notify("textDocument/didChange", {
+          textDocument = {
+            uri = uri,
+            version = doc.version,
+          },
+          contentChanges = { change },
+        })
+      end
+    end
   end
 
   if is_save then
     state.client:notify("textDocument/didSave", {
       textDocument = { uri = uri },
-      text = text,
     })
   end
 end
@@ -343,6 +457,7 @@ end
 
 local function stop_server(quiet)
   state.stopping = true
+  cancel_pending_completion()
   if state.client then
     pcall(function()
       state.client:stop()
@@ -351,8 +466,13 @@ local function stop_server(quiet)
   state.client = nil
   state.starting = false
   state.initialized = false
+  state.sync_kind = 1
+  state.resolve_provider = false
   state.opened_docs = {}
   state.pending_syncs = {}
+  state.last_completion = nil
+  state.just_accepted = nil
+  state.last_line_lens = {}
   clear_all_ui_state()
   state.stopping = false
   if not quiet then
@@ -388,6 +508,8 @@ local function ensure_server(filepath, interactive)
 
   state.starting = true
   state.initialized = false
+  state.sync_kind = 1
+  state.resolve_provider = false
   state.root = root
   state.server_cmd = server_cmd
   state.python_path = detect_python_interpreter(root)
@@ -413,17 +535,24 @@ local function ensure_server(filepath, interactive)
 
   client:on_notification("textDocument/publishDiagnostics", handle_publish_diagnostics)
 
-  client:on_notification("window/logMessage", function(params)
-    if type(params) == "table" and type(params.message) == "string" then
-      larry.log("[server] " .. params.message)
-    end
-  end)
+  -- Only subscribe to window/logMessage in debug mode so server log bursts
+  -- never wake Bubble Tea's UI loop or trigger unnecessary screen redraws.
+  if cfg.debug then
+    client:on_notification("window/logMessage", function(params)
+      if type(params) == "table" and type(params.message) == "string" then
+        larry.log("[server] " .. params.message)
+      end
+    end)
+  end
 
   client:on_exit(function(exit_err)
     local was_stopping = state.stopping
+    cancel_pending_completion()
     state.client = nil
     state.starting = false
     state.initialized = false
+    state.sync_kind = 1
+    state.resolve_provider = false
     state.opened_docs = {}
     if not was_stopping then
       larry.ui.set_badge(BADGE_ID, "PY!", "red", 40)
@@ -434,7 +563,7 @@ local function ensure_server(filepath, interactive)
   local root_uri = larry.lsp.path_to_uri(root)
   local init_params = {
     processId = nil,
-    clientInfo = { name = "larry", version = "1.0.0" },
+    clientInfo = { name = "larry", version = "1.1.0" },
     rootPath = root,
     rootUri = root_uri,
     workspaceFolders = {
@@ -446,7 +575,11 @@ local function ensure_server(filepath, interactive)
     initializationOptions = build_python_settings(),
     capabilities = {
       workspace = {
-        configuration = true,
+        -- IMPORTANT: Keep configuration = false so Pyright consumes settings from
+        -- workspace/didChangeConfiguration instead of issuing server->client
+        -- workspace/configuration requests (which Larry's LSPClient replies null to).
+        configuration = false,
+        applyEdit = false,
         didChangeConfiguration = { dynamicRegistration = false },
         workspaceFolders = true,
       },
@@ -477,7 +610,11 @@ local function ensure_server(filepath, interactive)
         completion = {
           completionItem = {
             snippetSupport = false,
+            labelDetailsSupport = true,
             documentationFormat = { "markdown", "plaintext" },
+            resolveSupport = {
+              properties = { "documentation", "detail", "additionalTextEdits" },
+            },
           },
         },
         signatureHelp = {
@@ -498,13 +635,27 @@ local function ensure_server(filepath, interactive)
       larry.ui.set_status("Pyright init failed")
       return
     end
+
+    if type(result) == "table" and type(result.capabilities) == "table" then
+      local caps = result.capabilities
+      local tds = caps.textDocumentSync
+      if type(tds) == "number" then
+        state.sync_kind = tds
+      elseif type(tds) == "table" then
+        state.sync_kind = tonumber(tds.change) or 1
+      end
+      if type(caps.completionProvider) == "table" then
+        state.resolve_provider = (caps.completionProvider.resolveProvider == true)
+      end
+    end
+
     state.initialized = true
     client:notify("initialized", {})
     client:notify("workspace/didChangeConfiguration", {
       settings = build_python_settings(),
     })
     larry.ui.set_badge(BADGE_ID, "PY", "green", 40)
-    larry.log("pyright initialized")
+    larry.log(string.format("pyright initialized (sync=%s, resolve=%s)", state.sync_kind == 2 and "incremental" or "full", tostring(state.resolve_provider)))
     flush_pending_syncs()
   end)
 
@@ -541,12 +692,14 @@ local function prepare_python_request()
 
   sync_document(path, larry.buf.text(), false)
   local line, col = larry.cursor.get()
+  local line_text = larry.buf.line(line)
   return {
     path = path,
     uri = larry.lsp.path_to_uri(path),
     line = line,
     col = col,
-    position = H.to_lsp_position(line, col),
+    line_text = line_text,
+    position = H.to_lsp_position(line, col, line_text),
   }
 end
 
@@ -594,18 +747,19 @@ local function jump_to_locations(title, result, rpc_err)
     return
   end
 
+  local file_cache = {}
   local items = {}
   for i, loc in ipairs(locs) do
-    local preview = H.read_line_preview(loc.path, loc.line)
+    local preview = H.read_line_preview(loc.path, loc.line, file_cache)
     local label = string.format("%s:%d:%d", larry.fs.basename(loc.path), loc.line, loc.col)
-    table.insert(items, {
+    items[#items + 1] = {
       id = tostring(i),
       label = label,
       detail = preview ~= "" and preview or loc.path,
       path = loc.path,
       line = loc.line,
       col = loc.col,
-    })
+    }
   end
   larry.ui.show_picker(title, items)
 end
@@ -652,17 +806,18 @@ local function cmd_references()
       larry.ui.set_status("Pyright: no references found")
       return
     end
+    local file_cache = {}
     local items = {}
     for i, loc in ipairs(locs) do
-      local preview = H.read_line_preview(loc.path, loc.line)
-      table.insert(items, {
+      local preview = H.read_line_preview(loc.path, loc.line, file_cache)
+      items[#items + 1] = {
         id = tostring(i),
         label = string.format("%s:%d:%d", larry.fs.basename(loc.path), loc.line, loc.col),
         detail = preview ~= "" and preview or loc.path,
         path = loc.path,
         line = loc.line,
         col = loc.col,
-      })
+      }
     end
     larry.ui.show_picker(string.format("Pyright References (%d)", #items), items)
   end)
@@ -688,52 +843,183 @@ local function cmd_document_symbols()
   end)
 end
 
-local function request_completions(manual)
-  local req
-  if manual then
-    req = prepare_python_request()
-  else
-    if not cfg.auto_complete or not state.client or not state.initialized or not state.client:is_running() then
-      return
-    end
-    local path = larry.buf.filepath()
-    local ft = larry.buf.filetype()
-    if not H.is_python_file(ft, path) or path == "" then
-      return
-    end
-    local line, col = larry.cursor.get()
-    local line_text = larry.buf.line(line)
-    if type(line_text) ~= "string" or col <= 1 then
-      return
-    end
-    -- Skip inside comments
-    local before_cursor = line_text:sub(1, col - 1)
-    if before_cursor:find("#", 1, true) then
-      return
-    end
-    local prev_char = before_cursor:sub(-1)
-    local prefix_start = H.identifier_prefix_start(line_text, col)
-    local prefix_len = col - prefix_start
-    local is_dot_trigger = (prev_char == ".")
-    if not is_dot_trigger and prefix_len < cfg.auto_complete_min_chars then
-      return
-    end
-    req = {
-      path = path,
-      uri = larry.lsp.path_to_uri(path),
-      line = line,
-      col = col,
-      position = H.to_lsp_position(line, col),
-      trigger_kind = is_dot_trigger and 2 or 1,
-      trigger_char = is_dot_trigger and "." or nil,
-    }
+-- ── Completions & Auto-Import Application ──
+
+local function record_just_accepted(path)
+  local l, c = larry.cursor.get()
+  local lt = larry.buf.line(l)
+  state.just_accepted = {
+    path = path,
+    line = l,
+    col = c,
+    line_text = lt,
+  }
+  state.last_completion = nil
+  state.last_line_lens[path .. ":" .. tostring(l)] = #lt
+end
+
+local function find_matching_entry(entries, chosen)
+  if type(entries) ~= "table" or type(chosen) ~= "table" then
+    return nil
   end
-  if not req then return end
+  local c_label = chosen.label or ""
+  local c_detail = chosen.detail or ""
+  local c_insert = chosen.insert_text or chosen.id or ""
+  local c_kind = chosen.kind or ""
+
+  -- 1. Exact match on label + detail + insert_text + kind
+  for i = 1, #entries do
+    local e = entries[i]
+    if e.label == c_label and e.detail == c_detail and e.insert_text == c_insert and (c_kind == "" or e.kind == c_kind) then
+      return e
+    end
+  end
+  -- 2. Fallback match on label + insert_text
+  for i = 1, #entries do
+    local e = entries[i]
+    if e.label == c_label and e.insert_text == c_insert then
+      return e
+    end
+  end
+  -- 3. Fallback match on label
+  for i = 1, #entries do
+    local e = entries[i]
+    if e.label == c_label then
+      return e
+    end
+  end
+  return nil
+end
+
+local function format_auto_import_status(entry)
+  if type(entry.raw) == "table" and type(entry.raw.data) == "table" and type(entry.raw.data.autoImportText) == "string" then
+    local clean = H.trim(entry.raw.data.autoImportText:gsub("`+", ""))
+    if clean ~= "" then
+      return "Auto-imported: " .. clean
+    end
+  end
+  if entry.detail and entry.detail ~= "" then
+    return "Auto-imported " .. entry.label .. " (" .. entry.detail .. ")"
+  end
+  return "Auto-imported " .. entry.label
+end
+
+local function apply_additional_edits_only(expected_path, additional_edits, entry)
+  if type(additional_edits) ~= "table" or #additional_edits == 0 then
+    return
+  end
+  if larry.buf.filepath() ~= expected_path then
+    return
+  end
+  local cur_l, cur_c = larry.cursor.get()
+  local cur_text = larry.buf.text()
+  local new_text, new_l, new_c = H.apply_text_edits(cur_text, additional_edits, cur_l, cur_c)
+  if new_text ~= cur_text then
+    larry.buf.set_text(new_text)
+    larry.cursor.set(new_l, new_c)
+    record_just_accepted(expected_path)
+    sync_document(expected_path, new_text, false)
+    larry.ui.set_status(format_auto_import_status(entry))
+  end
+end
+
+local function apply_completion_entry(entry, expected_path, prefix_start)
+  if not entry or larry.buf.filepath() ~= expected_path then
+    return
+  end
+
+  cancel_pending_completion()
+
+  local cur_line, cur_col = larry.cursor.get()
+  local line_text = larry.buf.line(cur_line)
+  local rep_start_col = prefix_start
+  local rep_end_col = cur_col
+
+  local raw = entry.raw
+  if type(raw) == "table" and type(raw.textEdit) == "table" and type(raw.textEdit.range) == "table" then
+    local te_range = raw.textEdit.range
+    if type(te_range.start) == "table" and type(te_range["end"]) == "table" then
+      local te_s_line = (tonumber(te_range.start.line) or -1) + 1
+      local te_e_line = (tonumber(te_range["end"].line) or -1) + 1
+      if te_s_line == cur_line and te_e_line == cur_line then
+        local te_start_col = H.utf16_to_rune_col(line_text, te_range.start.character)
+        local te_end_col = H.utf16_to_rune_col(line_text, te_range["end"].character)
+        if te_start_col < rep_start_col then
+          rep_start_col = te_start_col
+        end
+        if te_start_col <= cur_col then
+          rep_start_col = te_start_col
+        end
+        if te_end_col > rep_end_col then
+          rep_end_col = te_end_col
+        end
+      end
+    end
+  end
+
+  if rep_start_col < 1 then rep_start_col = 1 end
+  if rep_end_col < rep_start_col then rep_end_col = rep_start_col end
+
+  local insert_text = entry.insert_text or entry.label or ""
+
+  -- Case 1: Inline additionalTextEdits (e.g. Pyright auto-import) -> single atomic buffer update
+  if entry.has_additional_edits and type(raw) == "table" and type(raw.additionalTextEdits) == "table" and #raw.additionalTextEdits > 0 then
+    local main_edit = {
+      range = {
+        start = H.to_lsp_position(cur_line, rep_start_col, line_text),
+        ["end"] = H.to_lsp_position(cur_line, rep_end_col, line_text),
+      },
+      newText = insert_text,
+    }
+    local all_edits = { main_edit }
+    for i = 1, #raw.additionalTextEdits do
+      all_edits[#all_edits + 1] = raw.additionalTextEdits[i]
+    end
+
+    local cur_text = larry.buf.text()
+    local new_text, new_l, new_c = H.apply_text_edits(cur_text, all_edits, cur_line, cur_col)
+    larry.buf.set_text(new_text)
+    larry.cursor.set(new_l, new_c)
+    record_just_accepted(expected_path)
+    sync_document(expected_path, new_text, false)
+    larry.ui.set_status(format_auto_import_status(entry))
+    return
+  end
+
+  -- Case 2: Standard completion (fast O(1) in-place edit, no full-buffer copy)
+  if rep_end_col > rep_start_col then
+    larry.buf.delete_range(cur_line, rep_start_col, cur_line, rep_end_col)
+  end
+  if insert_text ~= "" then
+    larry.buf.insert(cur_line, rep_start_col, insert_text)
+  end
+  record_just_accepted(expected_path)
+  sync_document(expected_path, larry.buf.text(), false)
+
+  -- Case 3: Deferred auto-import via completionItem/resolve (e.g. BasedPyright / lazy servers)
+  -- Only resolve when additionalTextEdits is nil (an explicit empty {} means no import needed).
+  if state.resolve_provider and entry.is_auto_import and type(raw) == "table" and raw.additionalTextEdits == nil
+     and state.client and state.client:is_running() then
+    state.client:request("completionItem/resolve", raw, function(resolved, rpc_err)
+      if rpc_err or type(resolved) ~= "table" then
+        return
+      end
+      if type(resolved.additionalTextEdits) == "table" and #resolved.additionalTextEdits > 0 then
+        apply_additional_edits_only(expected_path, resolved.additionalTextEdits, entry)
+      end
+    end)
+  end
+end
+
+local function send_completion_request(req, manual)
+  if not req or not state.client or not state.initialized or not state.client:is_running() then
+    return
+  end
+
+  cancel_pending_completion()
 
   local snapshot_line = req.line
-  local snapshot_col = req.col
-  local line_text = larry.buf.line(snapshot_line)
-  local prefix_start = H.identifier_prefix_start(line_text, snapshot_col)
+  local prefix_start = req.prefix_start_col or H.identifier_prefix_start(req.line_text, req.col)
 
   state.completion_seq = state.completion_seq + 1
   local seq = state.completion_seq
@@ -743,11 +1029,14 @@ local function request_completions(manual)
     ctx.triggerCharacter = req.trigger_char
   end
 
-  state.client:request("textDocument/completion", {
+  local req_id = state.client:request("textDocument/completion", {
     textDocument = { uri = req.uri },
     position = req.position,
     context = ctx,
   }, function(result, rpc_err)
+    if state.inflight_completion_id == req_id then
+      state.inflight_completion_id = nil
+    end
     if seq ~= state.completion_seq then
       return
     end
@@ -765,20 +1054,59 @@ local function request_completions(manual)
       return
     end
 
-    local items = H.extract_completions(result)
-    if #items == 0 then
+    local cur_line_text = larry.buf.line(cur_line)
+    local cur_prefix = ""
+    if cur_col > prefix_start then
+      local s_byte = H.rune_to_byte_offset(cur_line_text, prefix_start)
+      local e_byte = H.rune_to_byte_offset(cur_line_text, cur_col) - 1
+      if e_byte >= s_byte then
+        cur_prefix = cur_line_text:sub(s_byte, e_byte)
+      end
+    end
+
+    local ui_items, entries, is_incomplete = H.extract_completions(result, cur_prefix, cfg.max_completion_items)
+    state.last_completion = {
+      path = req.path,
+      line = snapshot_line,
+      start_col = prefix_start,
+      prefix = cur_prefix,
+      is_incomplete = is_incomplete,
+    }
+
+    if #ui_items == 0 then
       if manual then
         larry.ui.set_status("Pyright: no completions")
       end
       return
     end
 
-    -- Prefer Larry's native cursor-anchored floating completion popup
+    -- Workaround for Larry binaries that invoke show_completions / show_picker
+    -- callbacks outside plugin.Manager.withAPI (where m.activeAPI is nil and
+    -- larry.buf.* calls become no-ops). Deferring 1ms runs inside HandleAsyncEvent
+    -- with a live EditorAPI bound.
+    local function run_with_editor_api(fn)
+      if larry.buf.filepath() ~= "" then
+        fn()
+      else
+        larry.timer.after(1, fn)
+      end
+    end
+
+    local function on_select(chosen)
+      local matched = find_matching_entry(entries, chosen)
+      if matched then
+        run_with_editor_api(function()
+          apply_completion_entry(matched, req.path, prefix_start)
+        end)
+      end
+    end
+
+    -- Prefer Larry's native cursor-anchored floating completion popup with custom accept callback
     if type(larry.ui.show_completions) == "function" then
-      larry.ui.show_completions(items, {
+      larry.ui.show_completions(ui_items, {
         line = snapshot_line,
         start_col = prefix_start,
-      })
+      }, on_select)
       return
     end
 
@@ -787,27 +1115,136 @@ local function request_completions(manual)
       return
     end
     local picker_items = {}
-    for _, it in ipairs(items) do
-      table.insert(picker_items, {
-        id = it.insert_text,
-        label = it.label,
-        detail = it.picker_detail or it.detail,
-      })
+    for i = 1, #entries do
+      local e = entries[i]
+      picker_items[i] = {
+        id = tostring(i),
+        label = e.label,
+        detail = e.picker_detail or e.detail,
+      }
     end
     larry.ui.show_picker("Pyright Completions", picker_items, function(chosen)
-      if not chosen or not chosen.id or chosen.id == "" then
+      if not chosen or not chosen.id then
         return
       end
-      if cur_col > prefix_start then
-        larry.buf.delete_range(snapshot_line, prefix_start, snapshot_line, cur_col)
+      local idx = tonumber(chosen.id)
+      local matched = idx and entries[idx] or find_matching_entry(entries, chosen)
+      if matched then
+        run_with_editor_api(function()
+          apply_completion_entry(matched, req.path, prefix_start)
+        end)
       end
-      larry.buf.insert(snapshot_line, prefix_start, chosen.id)
     end)
   end)
+
+  if req_id then
+    state.inflight_completion_id = req_id
+  end
+end
+
+local function schedule_auto_completions()
+  cancel_pending_completion()
+
+  if not cfg.auto_complete or not state.client or not state.initialized or not state.client:is_running() then
+    return
+  end
+
+  local path = larry.buf.filepath()
+  local ft = larry.buf.filetype()
+  if not H.is_python_file(ft, path) or path == "" then
+    return
+  end
+
+  local line, col = larry.cursor.get()
+  local line_text = larry.buf.line(line)
+
+  -- Do not immediately re-open completions on the token we just accepted
+  if state.just_accepted then
+    local ja = state.just_accepted
+    state.just_accepted = nil
+    if ja.path == path and ja.line == line and ja.col == col and ja.line_text == line_text then
+      return
+    end
+  end
+
+  -- Track line length so backspacing / deleting text doesn't spam completions
+  local len_key = path .. ":" .. tostring(line)
+  local prev_len = state.last_line_lens[len_key]
+  local cur_len = #line_text
+  state.last_line_lens[len_key] = cur_len
+  if prev_len ~= nil and cur_len < prev_len then
+    state.last_completion = nil
+    return
+  end
+
+  local ctx = H.analyze_completion_context(line_text, col, cfg.auto_complete_min_chars)
+  if not ctx then
+    state.last_completion = nil
+    return
+  end
+
+  -- If we already have a complete (non-incomplete) completion result for this
+  -- exact prefix start and the user simply typed more characters, let Larry's
+  -- native Go prefix filter handle it without round-tripping to Pyright.
+  local lc = state.last_completion
+  if lc and not lc.is_incomplete
+     and lc.path == path and lc.line == line and lc.start_col == ctx.prefix_start_col
+     and ctx.trigger_char == nil
+     and #ctx.prefix >= #lc.prefix
+     and ctx.prefix:sub(1, #lc.prefix) == lc.prefix then
+    return
+  end
+
+  local delay = cfg.auto_complete_debounce_ms
+  if ctx.trigger_char == "." then
+    delay = math.min(delay, 30)
+  end
+
+  local function fire()
+    state.completion_timer = nil
+    if not state.client or not state.initialized or not state.client:is_running() then
+      return
+    end
+    local cur_path = larry.buf.filepath()
+    if cur_path ~= path then
+      return
+    end
+    local cur_line, cur_col = larry.cursor.get()
+    if cur_line ~= line then
+      return
+    end
+    local cur_line_text = larry.buf.line(cur_line)
+    local fresh_ctx = H.analyze_completion_context(cur_line_text, cur_col, cfg.auto_complete_min_chars)
+    if not fresh_ctx then
+      return
+    end
+    send_completion_request({
+      path = cur_path,
+      uri = larry.lsp.path_to_uri(cur_path),
+      line = cur_line,
+      col = cur_col,
+      line_text = cur_line_text,
+      position = H.to_lsp_position(cur_line, cur_col, cur_line_text),
+      trigger_kind = fresh_ctx.trigger_kind,
+      trigger_char = fresh_ctx.trigger_char,
+      prefix_start_col = fresh_ctx.prefix_start_col,
+    }, false)
+  end
+
+  if delay <= 0 then
+    fire()
+  else
+    state.completion_timer = larry.timer.after(delay, fire)
+  end
 end
 
 local function cmd_complete()
-  request_completions(true)
+  local req = prepare_python_request()
+  if not req then return end
+  req.trigger_kind = 1
+  req.prefix_start_col = H.identifier_prefix_start(req.line_text, req.col)
+  state.last_completion = nil
+  send_completion_request(req, true)
 end
 
 local function cmd_signature_help()
@@ -846,14 +1283,14 @@ local function cmd_diagnostics_picker()
   for i, d in ipairs(diags) do
     local sev = (d.severity_name or "warn"):upper()
     local code = (d.code and d.code ~= "") and (" [" .. d.code .. "]") or ""
-    table.insert(items, {
+    items[#items + 1] = {
       id = tostring(i),
       label = string.format("[%s] %s", sev, d.message or ""),
       detail = string.format("L%d:%d%s", d.line or 1, d.col or 1, code),
       path = path,
       line = d.line or 1,
       col = d.col or 1,
-    })
+    }
   end
   larry.ui.show_picker(string.format("Pyright Diagnostics (%d)", #items), items)
 end
@@ -883,9 +1320,11 @@ local function cmd_status()
     "Server binary:  " .. (state.server_cmd ~= "" and state.server_cmd or "(not started)"),
     "Project root:   " .. (state.root ~= "" and state.root or "(none)"),
     "Python path:    " .. (state.python_path ~= "" and state.python_path or "(auto)"),
+    "Sync mode:      " .. (state.sync_kind == 2 and "incremental" or "full"),
+    "Auto-imports:   " .. (cfg.auto_import_completions and "enabled" or "disabled"),
     "Type checking:  " .. cfg.type_checking_mode,
     "Diagnostic mode:" .. " " .. cfg.diagnostic_mode,
-    "Synced files:   " .. tostring(open_count),
+    "Synced files:   " .. tostring(open_count) .. " / " .. tostring(cfg.max_open_docs),
     string.format("Diagnostics:    %d errors, %d warnings", total_errs, total_warns),
     "",
     "Shortcuts:",
@@ -899,6 +1338,8 @@ end
 local function cmd_restart()
   stop_server(true)
   state.missing_notified = false
+  state.root_cache = {}
+  state.cmd_cache = {}
   local path = larry.buf.filepath()
   if ensure_server(path, true) then
     if H.is_python_file(larry.buf.filetype(), path) and path ~= "" then
@@ -910,7 +1351,7 @@ end
 
 -- ── Lifecycle Hooks ──
 
-local function on_python_buffer(is_save)
+local function on_python_buffer(is_save, skip_if_clean_open)
   if not cfg.enabled then
     return
   end
@@ -919,30 +1360,50 @@ local function on_python_buffer(is_save)
   if not H.is_python_file(ft, path) or path == "" then
     return
   end
-  if ensure_server(path) then
-    sync_document(path, larry.buf.text(), is_save)
+  if not ensure_server(path) then
+    return
   end
+
+  -- Fast path on tab_switch/file_open: avoid copying the whole buffer when
+  -- this document is already open in Pyright and unmodified.
+  if skip_if_clean_open and not is_save and state.initialized then
+    local uri = larry.lsp.path_to_uri(path)
+    local doc = state.opened_docs[uri]
+    if doc and not larry.buf.modified() then
+      state.access_seq = state.access_seq + 1
+      doc.last_used = state.access_seq
+      return
+    end
+  end
+
+  sync_document(path, larry.buf.text(), is_save)
 end
 
 larry.on("init", function()
-  on_python_buffer(false)
+  on_python_buffer(false, true)
 end)
 
 larry.on("file_open", function()
-  on_python_buffer(false)
+  cancel_pending_completion()
+  state.last_completion = nil
+  state.just_accepted = nil
+  on_python_buffer(false, true)
 end)
 
 larry.on("tab_switch", function()
-  on_python_buffer(false)
+  cancel_pending_completion()
+  state.last_completion = nil
+  state.just_accepted = nil
+  on_python_buffer(false, true)
 end)
 
 larry.on("buffer_change", function()
-  on_python_buffer(false)
-  request_completions(false)
+  on_python_buffer(false, false)
+  schedule_auto_completions()
 end)
 
 larry.on("after_save", function()
-  on_python_buffer(true)
+  on_python_buffer(true, false)
 end)
 
 larry.on("quit", function()
@@ -999,7 +1460,7 @@ larry.cmd.register("pyright.symbols", {
 
 larry.cmd.register("pyright.complete", {
   title = "Code Completions",
-  description = "Show Pyright completions and insert at cursor",
+  description = "Show Pyright completions and auto-imports at cursor",
   category = "Python LSP",
   key = km("complete", "alt+j"),
 }, cmd_complete)
